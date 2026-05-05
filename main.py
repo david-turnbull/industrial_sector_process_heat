@@ -8,12 +8,14 @@ This script generates a SQLite database containing process heat and non-process 
 for various industrial sectors, scaling the baseline data to future periods.
 """
 import math
+import os
 from collections import defaultdict
 import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote_plus
 import pandas as pd
 DATA_ID = "AGG_INDUSTRY_HEAT_001"
 DATASET_VERSION = "v3"
@@ -214,13 +216,13 @@ class Industry:
         return self.nph_fraction > EPS
     @property
     def tech_base(self) -> str:
-        return f"I_{self.code.lower()}"
+        return f"I_{self.code.upper()}"
     @property
     def tech_ph(self) -> str:
-        return f"{self.tech_base}_ph"
+        return f"{self.tech_base}_PH"
     @property
     def tech_nph(self) -> str:
-        return f"{self.tech_base}_nph"
+        return f"{self.tech_base}_NPH"
     @property
     def demand_base(self) -> str:
         return f"I_d_{self.code.lower()}"
@@ -239,13 +241,104 @@ def canonical_region(value: Any) -> str:
 def _slug(value: str) -> str:
     text = re.sub(r"[^A-Za-z0-9]+", "_", value.strip())
     return re.sub(r"_+", "_", text).strip("_").upper()
-def industry_from_title(title: Any) -> str | None:
-    if not isinstance(title, str):
+# Industry profile table-number maps for the aggregated industry (sector='agg')
+# NRCan uses different rn/table_number layouts for Canada-level pages versus
+# province/region pages. The PostgreSQL star schema can lose the exact original
+# table_title when table_number/parser/source_type are reused, so the safest
+# way to recover the industrial profile is by sector + jurisdiction + table_number.
+REGIONAL_AGG_PROFILE_INDUSTRY_BY_TABLE_NUMBER: dict[int, str] = {
+    3: "Construction",
+    4: "Pulp and Paper",
+    5: "Smelting and Refining",
+    6: "Petroleum Refining",
+    7: "Cement",
+    8: "Chemicals",
+    9: "Iron and Steel",
+    10: "Other Manufacturing",
+    11: "Forestry",
+    12: "Mining, Quarrying, Oil and Gas Extraction",
+}
+
+NATIONAL_AGG_PROFILE_INDUSTRY_BY_TABLE_NUMBER: dict[int, str] = {
+    7: "Construction",
+    8: "Pulp and Paper",
+    9: "Smelting and Refining",
+    10: "Petroleum Refining",
+    11: "Cement",
+    12: "Chemicals",
+    13: "Iron and Steel",
+    14: "Other Manufacturing",
+    15: "Forestry",
+    16: "Mining, Quarrying, Oil and Gas Extraction",
+}
+
+INDUSTRY_NAME_ALIASES: dict[str, str] = {
+    "Cement Industry": "Cement",
+    "Mining, Quarrying, and Oil and Gas Extraction": "Mining, Quarrying, Oil and Gas Extraction",
+    "Mining, Quarrying, Oil and Gas Extraction": "Mining, Quarrying, Oil and Gas Extraction",
+}
+
+
+def _clean_text(value: Any) -> str:
+    text = "" if value is None else str(value)
+    text = text.replace("\xa0", " ")
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def _canonical_industry_name(value: Any) -> str | None:
+    text = _clean_text(value)
+    if not text:
         return None
-    suffix = " Secondary Energy Use and GHG Emissions"
-    if title.endswith(suffix) and not title.startswith("Secondary Energy Use"):
-        return title[: -len(suffix)]
+    text = INDUSTRY_NAME_ALIASES.get(text, text)
+    if text in INDUSTRIES:
+        return text
     return None
+
+
+def industry_from_title(title: Any) -> str | None:
+    """Infer configured industry name from a profile-style table title."""
+    title_clean = _clean_text(title)
+    if not title_clean:
+        return None
+
+    # Handles titles like:
+    #   Disaggregated Industry -  Iron and Steel Secondary Energy Use and GHG Emissions
+    title_clean = re.sub(r"^Disaggregated Industry\s*-\s*", "", title_clean)
+
+    suffix = " Secondary Energy Use and GHG Emissions"
+    if title_clean.endswith(suffix) and not title_clean.startswith("Secondary Energy Use"):
+        return _canonical_industry_name(title_clean[: -len(suffix)])
+
+    return None
+
+
+def industry_from_record(row: pd.Series) -> str | None:
+    """Infer industry from one tidy/source row.
+
+    For sector='agg', prefer table_number over table_title. This is important
+    for the PostgreSQL star schema because dim_source_table may not uniquely
+    preserve title when the same table_number/parser/source_type pattern appears
+    in more than one NRCan page layout.
+    """
+    sector = _clean_text(row.get("sector")).lower()
+    parser_name = _clean_text(row.get("parser_name"))
+    if sector == "agg" and parser_name == "industrial_profile_energy_ghg":
+        try:
+            table_number = int(row.get("table_number"))
+        except (TypeError, ValueError):
+            table_number = None
+
+        region = canonical_region(row.get("jurisdiction"))
+        if table_number is not None:
+            if region == "CA":
+                industry = NATIONAL_AGG_PROFILE_INDUSTRY_BY_TABLE_NUMBER.get(table_number)
+            else:
+                industry = REGIONAL_AGG_PROFILE_INDUSTRY_BY_TABLE_NUMBER.get(table_number)
+            if industry:
+                return industry
+
+    return industry_from_title(row.get("table_title"))
 def get_industries() -> dict[str, Industry]:
     """Returns configured Industry sectors."""
     out = {}
@@ -264,9 +357,9 @@ def fuel_comm(fuel: str, grade: str | None = None) -> str:
         return base.lower().replace("i_", "I_")
     return f"{base}_{grade}".lower().replace("i_", "I_")
 def import_tech_name(commodity: str) -> str:
-    return f"{IMPORT_TECH_PREFIX}_{_slug(commodity)}".lower().replace("i_import", "I_import")
+    return f"{IMPORT_TECH_PREFIX}_{_slug(commodity)}".upper()
 def fuel_split_tech_name(base_comm: str, grade: str) -> str:
-    return f"I_split_{_slug(base_comm)}_{normalize_temperature_grade(grade)}".lower().replace("i_", "I_")
+    return f"I_SPLIT_{_slug(base_comm)}_{normalize_temperature_grade(grade).upper()}"
 def _grade_dict_is_valid(split: dict[str, float], label: str) -> dict[str, float]:
     keys = set(split)
     expected = {"high", "med", "low"}
@@ -438,7 +531,117 @@ def apply_electrification_schedule(
         if year is not None:
             ELECTRIFICATION_STAGE_COMPLETION_YEARS[stage] = int(year)
     validate_electrification_schedule()
-def read_source(csv_path: Path) -> pd.DataFrame:
+SOURCE_QUERY = """
+SELECT
+    st.source_system,
+    st.source_url,
+    st.source_type,
+    sec.sector_code AS sector,
+    geo.jurisdiction,
+    fact.requested_year,
+    st.table_number,
+    st.page,
+    st.parser_name,
+    st.table_title,
+    met.section,
+    met.entity,
+    met.metric,
+    met.unit,
+    fact.year,
+    fact.value,
+    fact.is_share,
+    fact.notes,
+    fact.retrieved_at
+FROM fact_energy_observations AS fact
+JOIN dim_geography AS geo
+  ON geo.geography_id = fact.geography_id
+JOIN dim_sector AS sec
+  ON sec.sector_id = fact.sector_id
+JOIN dim_metric AS met
+  ON met.metric_id = fact.metric_id
+JOIN dim_source_table AS st
+  ON st.source_table_id = fact.source_table_id
+WHERE LOWER(sec.sector_code) = 'agg'
+"""
+
+
+def load_env_file(env_path: Path | None) -> None:
+    """Load simple KEY=VALUE pairs from a .env file without requiring python-dotenv."""
+    if env_path is None or not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        os.environ.setdefault(key, value)
+
+
+def first_env(*names: str, default: str | None = None) -> str | None:
+    for name in names:
+        value = os.getenv(name)
+        if value not in (None, ""):
+            return value
+    return default
+
+
+def create_postgres_engine_from_env(
+    *,
+    env_path: Path | None = None,
+    db_host: str | None = None,
+    db_port: str | None = None,
+) -> Any:
+    """Create a SQLAlchemy engine for the existing PostgreSQL database.
+
+    Preferred .env.example names:
+      DB_USER, DB_PASSWORD, DB_NAME
+
+    Mage/Docker fallbacks also supported:
+      POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB, POSTGRES_DBNAME
+    """
+    try:
+        from sqlalchemy import create_engine
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "SQLAlchemy is required when --source postgres is used. "
+            "Install it with: pip install sqlalchemy psycopg2-binary"
+        ) from exc
+
+    load_env_file(env_path)
+
+    user = first_env("DB_USER", "POSTGRES_USER")
+    password = first_env("DB_PASSWORD", "POSTGRES_PASSWORD")
+    database = first_env("DB_NAME", "POSTGRES_DB", "POSTGRES_DBNAME")
+    host = db_host or first_env("DB_HOST", "POSTGRES_HOST", default="localhost")
+    port = str(db_port or first_env("DB_PORT", "POSTGRES_PORT", default="5432"))
+
+    missing = [
+        name
+        for name, value in {
+            "DB_USER/POSTGRES_USER": user,
+            "DB_PASSWORD/POSTGRES_PASSWORD": password,
+            "DB_NAME/POSTGRES_DB/POSTGRES_DBNAME": database,
+        }.items()
+        if not value
+    ]
+    if missing:
+        raise ValueError(
+            "Missing PostgreSQL connection settings: "
+            + ", ".join(missing)
+            + ". Set them in .env or the shell environment."
+        )
+
+    url = (
+        "postgresql+psycopg2://"
+        f"{quote_plus(str(user))}:{quote_plus(str(password))}"
+        f"@{host}:{port}/{quote_plus(str(database))}"
+    )
+    return create_engine(url)
+
+
+def clean_source_frame(df: pd.DataFrame) -> pd.DataFrame:
     required = {
         "source_system",
         "source_url",
@@ -458,30 +661,82 @@ def read_source(csv_path: Path) -> pd.DataFrame:
         "value",
         "is_share",
     }
-    df = pd.read_csv(csv_path)
     missing = required - set(df.columns)
     if missing:
-        raise ValueError(f"Input file is missing columns: {sorted(missing)}")
+        raise ValueError(f"Input source is missing columns: {sorted(missing)}")
+
+    df = df.copy()
     df["jurisdiction"] = df["jurisdiction"].map(canonical_region)
+
     excluded_regions = {canonical_region(x) for x in REGIONS_TO_EXCLUDE}
     df = df[~df["jurisdiction"].map(canonical_region).isin(excluded_regions)].copy()
-    df = df[df["sector"].astype(str).str.lower().eq("agg")].copy()
-    df["industry"] = df["table_title"].map(industry_from_title)
+
+    # This industrial heat build should use the aggregated-industry CEUD pages.
+    # The PostgreSQL star schema can have misleading dim_source_table.table_title
+    # values, so industry_from_record uses sector + jurisdiction + table_number
+    # before falling back to table_title.
+    df = df[df["sector"].astype(str).str.strip().str.lower().eq("agg")].copy()
+    df["industry"] = df.apply(industry_from_record, axis=1)
     df = df[df["industry"].notna()].copy()
+
     industries = get_industries()
     df = df[df["industry"].isin(industries.keys())].copy()
+
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
-    df = df.dropna(subset=["value", "year", "jurisdiction", "industry", "entity", "metric", "section"])
+    df["year"] = pd.to_numeric(df["year"], errors="coerce")
+    df = df.dropna(
+        subset=["value", "year", "jurisdiction", "industry", "entity", "metric", "section"]
+    )
+    df["year"] = df["year"].astype(int)
+
     if REGIONS_TO_INCLUDE is not None:
         keep = {canonical_region(x) for x in REGIONS_TO_INCLUDE}
         df = df[df["jurisdiction"].map(canonical_region).isin(keep)].copy()
+
     found = sorted(df["industry"].unique())
     expected = sorted(industries)
     if found != expected:
         missing_ind = sorted(set(expected) - set(found))
         extra_ind = sorted(set(found) - set(expected))
-        raise ValueError(f"Industry mismatch. Missing={missing_ind}; unexpected={extra_ind}")
+
+        debug = (
+            df.groupby(["jurisdiction", "table_number", "parser_name", "table_title"], dropna=False)
+            .size()
+            .reset_index(name="rows")
+            .sort_values(["jurisdiction", "table_number"])
+            .head(40)
+        )
+
+        raise ValueError(
+            f"Industry mismatch. Missing={missing_ind}; unexpected={extra_ind}\n"
+            "First mapped source groups after filtering:\n"
+            f"{debug.to_string(index=False)}"
+        )
+
     return df
+
+
+def read_source_from_csv(csv_path: Path) -> pd.DataFrame:
+    return clean_source_frame(pd.read_csv(csv_path))
+
+
+def read_source_from_postgres(engine: Any) -> pd.DataFrame:
+    """Reconstruct the tidy source dataframe from the existing star schema."""
+    try:
+        from sqlalchemy import text
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(
+            "SQLAlchemy is required when --source postgres is used. "
+            "Install it with: pip install sqlalchemy psycopg2-binary"
+        ) from exc
+
+    df = pd.read_sql(text(SOURCE_QUERY), engine)
+    if df.empty:
+        raise ValueError(
+            "No rows were returned from the PostgreSQL star schema. "
+            "Check that fact_energy_observations and dimensions are loaded and include sector_code='agg'."
+        )
+    return clean_source_frame(df)
 def _validate_period_config() -> None:
     if sorted(MODEL_PERIODS) != list(MODEL_PERIODS):
         raise ValueError(f"MODEL_PERIODS must be sorted ascending: {MODEL_PERIODS}")
@@ -846,11 +1101,11 @@ def populate_database(conn: sqlite3.Connection, demand: pd.DataFrame, shares: pd
             )
         )
     def ph_group_name(ind: Industry) -> str:
-        return f"{ind.tech_base}_ph_group"
+        return f"{ind.tech_base}_PH_GROUP"
     def ph_fuel_tech_name(ind: Industry, fuel: str) -> str:
         base = fuel_comm(fuel)
-        suffix = _slug(base[2:] if base.startswith("I_") else base).lower()
-        return f"{ind.tech_base}_{suffix}_ph"
+        suffix = _slug(base[2:] if base.startswith("I_") else base)
+        return f"{ind.tech_base}_{suffix}_PH"
     def add_ph_group(ind: Industry) -> str:
         group = ph_group_name(ind)
         tech_group_rows.append((group, f"Process heat technology group for {ind.name}.", DATA_ID))
@@ -1508,12 +1763,11 @@ def validate_database(conn: sqlite3.Connection) -> str:
     else:
         lines.append("Foreign-key check passed.")
     return "\n".join(lines)
-def build_database(csv_path: Path, schema_path: Path, out_path: Path, report_path: Path | None = None, overwrite: bool = False) -> None:
+def build_database_from_frame(df: pd.DataFrame, schema_path: Path, out_path: Path, report_path: Path | None = None, overwrite: bool = False) -> None:
     if out_path.exists() and not overwrite:
         raise FileExistsError(f"{out_path} already exists. Use --overwrite to replace it.")
     if out_path.exists():
         out_path.unlink()
-    df = read_source(csv_path)
     demand, shares, baseline_demand = build_model_frames(df)
     conn = sqlite3.connect(out_path)
     try:
@@ -1544,9 +1798,40 @@ def build_database(csv_path: Path, schema_path: Path, out_path: Path, report_pat
         conn.close()
     if report_path:
         report_path.write_text(report + "\n", encoding="utf-8")
+
+
+def build_database_from_csv(csv_path: Path, schema_path: Path, out_path: Path, report_path: Path | None = None, overwrite: bool = False) -> None:
+    df = read_source_from_csv(csv_path)
+    build_database_from_frame(df, schema_path, out_path, report_path, overwrite)
+
+
+def build_database_from_postgres(
+    *,
+    env_path: Path | None,
+    db_host: str | None,
+    db_port: str | None,
+    schema_path: Path,
+    out_path: Path,
+    report_path: Path | None = None,
+    overwrite: bool = False,
+) -> None:
+    engine = create_postgres_engine_from_env(env_path=env_path, db_host=db_host, db_port=db_port)
+    df = read_source_from_postgres(engine)
+    build_database_from_frame(df, schema_path, out_path, report_path, overwrite)
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Build an industrial heat SQLite database from 2023 agg-sector NRCan tidy CSV data, scaling future periods by configured multipliers.")
-    parser.add_argument("--csv", default="master_tidy_agg.csv", help="Input tidy CSV path.")
+    parser = argparse.ArgumentParser(description="Build an industrial heat SQLite database from 2023 agg-sector data stored in the existing PostgreSQL star schema.")
+    parser.add_argument(
+        "--source",
+        choices=("postgres", "csv"),
+        default="postgres",
+        help="Read source rows from the existing PostgreSQL star schema by default. Use csv only for legacy testing.",
+    )
+    parser.add_argument("--csv", default="master_tidy_agg.csv", help="Legacy input tidy CSV path; used only with --source csv.")
+    parser.add_argument("--env", default=".env", help="Path to .env file containing DB_USER, DB_PASSWORD, and DB_NAME.")
+    parser.add_argument("--db-host", default=None, help="PostgreSQL host. Defaults to DB_HOST/POSTGRES_HOST or localhost.")
+    parser.add_argument("--db-port", default=None, help="PostgreSQL port. Defaults to DB_PORT/POSTGRES_PORT or 5432.")
     parser.add_argument("--schema", default="schema.sql", help="Input schema.sql path.")
     parser.add_argument("--out", default="agg_industry_heat.sqlite", help="Output SQLite database path.")
     parser.add_argument("--report", default="agg_industry_heat_validation.txt", help="Validation report path.")
@@ -1587,14 +1872,25 @@ def main() -> None:
         stage_2_completion=args.stage_2_completion,
         stage_3_completion=args.stage_3_completion,
     )
-    build_database(
-        csv_path=Path(args.csv),
-        schema_path=Path(args.schema),
-        out_path=Path(args.out),
-        report_path=Path(args.report) if args.report else None,
-        overwrite=args.overwrite,
-    )
-    print(f"Created {args.out} using model version {DATASET_VERSION}; test_mode={TEST_MODE}")
+    if args.source == "postgres":
+        build_database_from_postgres(
+            env_path=Path(args.env) if args.env else None,
+            db_host=args.db_host,
+            db_port=args.db_port,
+            schema_path=Path(args.schema),
+            out_path=Path(args.out),
+            report_path=Path(args.report) if args.report else None,
+            overwrite=args.overwrite,
+        )
+    else:
+        build_database_from_csv(
+            csv_path=Path(args.csv),
+            schema_path=Path(args.schema),
+            out_path=Path(args.out),
+            report_path=Path(args.report) if args.report else None,
+            overwrite=args.overwrite,
+        )
+    print(f"Created {args.out} from {args.source} using model version {DATASET_VERSION}; test_mode={TEST_MODE}")
     if args.report:
         print(f"Wrote {args.report}")
 if __name__ == "__main__":
